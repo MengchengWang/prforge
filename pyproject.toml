@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "prforge"
+version = "0.1.0"
+description = "Issue in, mergeable PR out: a local, no-human OpenSpec delivery pipeline"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+prforge = "prforge.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["prforge"]

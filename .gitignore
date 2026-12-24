@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.coverage
+coverage.json
+*.egg-info/
+build/
+dist/
