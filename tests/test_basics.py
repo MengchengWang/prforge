@@ -446,5 +446,53 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual([c.name for c in self.preflight.blocking_failures(checks)], ["d"])
 
 
+
+class CancelDuringCommandTests(unittest.TestCase):
+    def test_cancel_stops_a_running_command_and_its_children(self):
+        import os
+        import time
+        from prforge.shell import CANCELLED, stream
+        with TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "pid"
+            script = f"sleep 120 & echo $! > '{pid_file}'; wait"
+            started = time.monotonic()
+            code = stream(script, cwd=Path(tmp), log_path=Path(tmp) / "x.log", echo=lambda line: None,
+                          timeout=300, cancel_check=lambda: time.monotonic() - started > 2)
+            elapsed = time.monotonic() - started
+            self.assertEqual(code, CANCELLED)
+            self.assertLess(elapsed, 8)  # not the two minutes the command wanted to run
+            child = int(pid_file.read_text().strip())
+            time.sleep(0.3)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child, 0)  # the child went down with the group
+            self.assertIn("被取消", (Path(tmp) / "x.log").read_text(encoding="utf-8"))
+
+    def test_without_a_cancel_the_command_runs_to_its_end(self):
+        from prforge.shell import stream
+        with TemporaryDirectory() as tmp:
+            code = stream("echo done", cwd=Path(tmp), log_path=Path(tmp) / "x.log", echo=lambda line: None,
+                          timeout=30, cancel_check=lambda: False)
+            self.assertEqual(code, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class CancelledRunTests(unittest.TestCase):
+    def test_a_cancelled_run_is_not_counted_as_a_failure(self):
+        from prforge import ledger
+        rows = [{"outcome": "cancelled", "reason": "调用方取消了这次运行", "estimated_size": "small", "model": "m"},
+                {"outcome": "cancelled", "reason": "调用方取消了这次运行", "estimated_size": "small", "model": "m"},
+                {"outcome": "done", "estimated_size": "small", "model": "m"}]
+        for r in rows:
+            r["failure_class"] = None if r["outcome"] == "done" else ledger.failure_class(r["reason"])
+        b = ledger.stats(rows)["buckets"]["m / small"]
+        self.assertEqual(ledger.failure_class(rows[0]["reason"]), "cancelled")
+        self.assertEqual((b["cancelled"], b["failures"]), (2, {}))
+        self.assertEqual(ledger.stats(rows)["failure_examples"], {})
+
+    def test_the_clarify_prompt_does_not_point_at_an_empty_change_path(self):
+        from prforge.pipeline import change_doc
+        self.assertIn("尚未创建", change_doc(""))
+        self.assertIn("openspec/changes/abc/", change_doc("abc"))

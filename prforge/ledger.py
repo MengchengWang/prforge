@@ -30,6 +30,7 @@ BASELINE = """擅长：单个仓库里一处自洽的改动；需求写明了目
 
 # Ordered: the first match wins, so put the specific reasons before the general ones.
 FAILURE_CLASSES = [
+    ("cancelled", ("调用方取消",)),
     ("rework_exhausted", ("反复打回",)),
     ("scope_or_secret", ("疑似密钥", "受保护的路径", "超出了需求和配置允许的范围")),
     ("coverage", ("低于要求的",)),
@@ -95,6 +96,8 @@ def stats(records: list[dict], model: str | None = None) -> dict:
         bucket["runs"] += 1
         if r.get("outcome") == "done":
             bucket["done"] += 1
+        elif r.get("outcome") == "cancelled":
+            bucket["cancelled"] = bucket.get("cancelled", 0) + 1
         else:
             name = r.get("failure_class") or "other"
             bucket["failures"][name] = bucket["failures"].get(name, 0) + 1
@@ -102,13 +105,13 @@ def stats(records: list[dict], model: str | None = None) -> dict:
             bucket["minutes"].append(r["minutes"])
     failures: dict[str, list[str]] = {}
     for r in rows:
-        if r.get("outcome") != "done":
+        if r.get("outcome") not in ("done", "cancelled"):
             failures.setdefault(r.get("failure_class") or "other", []).append(r.get("reason") or "")
     feedback = [r["feedback"] for r in rows if r.get("feedback")]
     return {
         "runs": len(rows), "models": sorted({r.get("model") or "?" for r in rows}),
         "buckets": {k: {"runs": v["runs"], "done_rate": round(v["done"] / v["runs"], 2),
-                        "median_minutes": _median(v["minutes"]), "failures": v["failures"]}
+                        "median_minutes": _median(v["minutes"]), "cancelled": v.get("cancelled", 0), "failures": v["failures"]}
                     for k, v in sorted(buckets.items())},
         "failure_examples": {k: [x[:200] for x in v[:3]] for k, v in sorted(failures.items())},
         "feedback": {"accepted": sum(1 for f in feedback if f["accepted"]),
@@ -127,6 +130,8 @@ def report(model: str | None = None, records: list[dict] | None = None) -> str:
         for key, b in s["buckets"].items():
             note = "" if b["runs"] >= MIN_SAMPLE else "（样本少，仅供参考）"
             failures = "、".join(f"{k} {v}" for k, v in b["failures"].items()) or "无"
+            if b["cancelled"]:
+                failures += f"；调用方取消 {b['cancelled']} 次（不计入失败）"
             lines.append(f"| {key} | {b['runs']}{note} | {b['done_rate']:.0%} | {b['median_minutes']} | {failures} |")
         if s["failure_examples"]:
             lines += ["", "## 失败原因（原文摘录）", ""]

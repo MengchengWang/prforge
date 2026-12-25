@@ -44,7 +44,7 @@ TOOLS = [
          "run_id": {"type": "string"},
          "from_stage": {"type": "string", "description": "强制从这个阶段重新开始，例如 implement / verify / design"},
          "callback_url": {"type": "string"}}}},
-    {"name": "cancel_run", "description": "取消一次正在进行的运行。在下一个阶段边界停下，不会强杀正在跑的 agent。",
+    {"name": "cancel_run", "description": "取消一次正在进行的运行。正在跑的 agent 会在数秒内被终止，之后可以 resume_run 从中断的阶段继续。",
      "inputSchema": {"type": "object", "required": ["run_id"], "properties": {"run_id": {"type": "string"}}}},
     {"name": "report_feedback", "description": "你看过交付结果后的裁决。这是服务学习能力边界最关键的信号：服务说完成不等于结果可采纳。",
      "inputSchema": {"type": "object", "required": ["run_id", "accepted"], "properties": {
@@ -173,7 +173,7 @@ class Service:
         if not alive:
             return {"run_id": run_id, "status": run.state.get("status"), "note": "这次运行已经不在进行中"}
         (run.dir / "CANCEL").write_text("cancel requested", encoding="utf-8")
-        return {"run_id": run_id, "status": "cancelling", "note": "会在当前阶段结束后停下"}
+        return {"run_id": run_id, "status": "cancelling", "note": "正在跑的 agent 会在数秒内被终止"}
 
     def listing(self, limit: int = 20) -> list[dict]:
         rows = []

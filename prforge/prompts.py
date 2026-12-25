@@ -9,7 +9,7 @@ COMMON = """
 - 代码仓库：{repo}（git 仓库；当前分支由工具管理，不要切换分支）
 - 报告目录：{reports}（在仓库之外；所有报告和笔记只能写到这里，仓库内不得留下报告或临时文件）
 - Issue：{issue_url}
-- Change 文档位置：活动 Change 在 openspec/changes/{change_id}/。如果这个目录不存在，说明 Change 已经归档，文档在 openspec/changes/archive/ 下名字以 {change_id} 结尾的目录里。已归档后不得重新创建活动目录，也不得再次归档。
+- Change 文档位置：{change_doc}
 - 基线分支：{base}；Change ID：{change_id}
 - 对照基线：判断有没有回归时，以当前分支与基线分支的分叉点为准（git merge-base HEAD origin/{base}）。远端主干上比分叉点更新的提交不算本分支的回归，它们之后会被合入；不要因为“远端主干有、本分支没有”而 REJECT。
 

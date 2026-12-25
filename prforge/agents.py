@@ -44,18 +44,19 @@ def build_command(preset: str, custom: str, model: str, sandbox: str) -> str:
                                   workdir="{workdir}", prompt_file="{prompt_file}")
 
 
-def run_agent(agent_cfg: dict, prompt: str, *, workdir: Path, run_dir: Path, stage: str, echo) -> AgentResult:
+def run_agent(agent_cfg: dict, prompt: str, *, workdir: Path, run_dir: Path, stage: str, echo, cancel_check=None) -> AgentResult:
     (run_dir / "prompts").mkdir(parents=True, exist_ok=True)
     (run_dir / "prompts" / f"{stage}.md").write_text(prompt, encoding="utf-8")
     log_path = run_dir / "logs" / f"{stage}.log"
     if agent_cfg["preset"] == "api":
         from .api_agent import run_api_agent
 
-        code = run_api_agent(agent_cfg, prompt, workdir=workdir, run_dir=run_dir, log_path=log_path, echo=echo)
+        code = run_api_agent(agent_cfg, prompt, workdir=workdir, run_dir=run_dir, log_path=log_path, echo=echo,
+                             cancel_check=cancel_check)
         return AgentResult(code, log_path)
     command = build_command(agent_cfg["preset"], agent_cfg["command"], agent_cfg["model"], agent_cfg["sandbox"])
     prompt_file = run_dir / "prompts" / f"{stage}.md"
     script = command.format(workdir=shlex.quote(str(workdir)), prompt_file=shlex.quote(str(prompt_file)))
     code = stream(script, cwd=workdir, log_path=log_path, echo=echo,
-                  timeout=float(agent_cfg["timeout_minutes"]) * 60)
+                  timeout=float(agent_cfg["timeout_minutes"]) * 60, cancel_check=cancel_check)
     return AgentResult(code, log_path)

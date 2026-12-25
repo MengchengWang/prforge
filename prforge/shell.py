@@ -5,6 +5,7 @@ import os
 import shlex
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,13 @@ class CmdError(Exception):
         self.code = code
         self.output = output[-4000:]
         super().__init__(f"{command}（exit {code}）：{self.output[-1500:]}")
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 @dataclass
@@ -55,11 +63,15 @@ def shell(script: str, cwd: Path | None = None, check: bool = True, timeout: flo
     return run(["bash", "-c", script], cwd=cwd, check=check, timeout=timeout)
 
 
-def stream(script: str, cwd: Path, log_path: Path, echo, timeout: float) -> int:
+CANCELLED = 130
+
+
+def stream(script: str, cwd: Path, log_path: Path, echo, timeout: float, cancel_check=None) -> int:
     """Run a shell script, teeing its output into a log file and ``echo(line)``.
 
-    Returns the exit code. The whole process group is killed on timeout so the
-    agent's child processes do not outlive it.
+    Returns the exit code, or CANCELLED when ``cancel_check()`` became true: the whole
+    process group is killed then, at once, so a cancel does not wait for the agent to finish.
+    The same kill happens on timeout, so the agent's child processes never outlive it.
     """
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w", encoding="utf-8") as log:
@@ -69,6 +81,18 @@ def stream(script: str, cwd: Path, log_path: Path, echo, timeout: float) -> int:
         )
         start = time.monotonic()
         killed = False
+        state = {"killed": False}
+
+        def watch() -> None:
+            while proc.poll() is None:
+                if cancel_check and cancel_check():
+                    state["killed"] = True
+                    _kill_group(proc)
+                    return
+                time.sleep(0.5)
+
+        if cancel_check:
+            threading.Thread(target=watch, name="prforge-cancel-watch", daemon=True).start()
         assert proc.stdout is not None
         try:
             for line in proc.stdout:
@@ -81,9 +105,12 @@ def stream(script: str, cwd: Path, log_path: Path, echo, timeout: float) -> int:
                     break
         finally:
             if proc.poll() is None and not killed:
-                os.killpg(proc.pid, signal.SIGKILL)
+                _kill_group(proc)
             proc.wait()
         if killed:
             log.write(f"\n[prforge] 超时（{int(timeout // 60)} 分钟），已终止\n")
             return 124
+        if state["killed"]:
+            log.write("\n[prforge] 运行被取消，已终止 agent\n")
+            return CANCELLED
         return proc.returncode

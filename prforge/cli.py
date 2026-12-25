@@ -101,6 +101,25 @@ def preflight(run: Run, ping: bool) -> bool:
     return False
 
 
+def cmd_wait(args: argparse.Namespace) -> int:
+    """Block until the run has ended, then print its summary.
+
+    Meant to be started in the background by a host that wakes a model when a command exits:
+    that is the callback for a conversation, with no external API needed.
+    """
+    from .service import Service
+
+    service = Service(Config.load(Path(args.config).expanduser() if args.config else None))
+    target = args.run_dir
+    summary = service.wait(Path(target).name if (Path(target).expanduser() / "state.json").is_file() else target,
+                           timeout_seconds=args.timeout_seconds)
+    print(json.dumps(summary, ensure_ascii=False, indent=1))
+    if not summary["finished"]:
+        print("等待超时，运行仍在进行；可以再次调用继续等", file=sys.stderr)
+        return 124
+    return 0 if summary["status"] == "done" else 1
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     from .service import Service, serve
 
@@ -181,6 +200,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init", help="生成配置模板").set_defaults(func=cmd_init)
 
     sub.add_parser("serve", help="以 MCP 服务方式运行（标准输入输出），给大模型调用").set_defaults(func=cmd_serve)
+
+    wait = sub.add_parser("wait", help="阻塞到一次运行结束。放到后台运行，结束时宿主会叫醒你：这就是回到对话的回调")
+    wait.add_argument("run_dir", help="运行编号或运行目录")
+    wait.add_argument("--timeout-seconds", type=int, default=3600)
+    wait.set_defaults(func=cmd_wait)
 
     feedback = sub.add_parser("feedback", help="记录你对一次运行结果的裁决，服务靠这个学习能力边界")
     feedback.add_argument("run_id")

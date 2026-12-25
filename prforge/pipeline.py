@@ -160,6 +160,14 @@ def github_slug(repo_spec: str) -> str | None:
     return match.group(1) if match else None
 
 
+def change_doc(change_id: str) -> str:
+    """The prompt line telling the agent where the Change documents live (or that there is none yet)."""
+    if not change_id:
+        return "Change 尚未创建：本阶段只读仓库，不得创建 openspec/ 下的内容。"
+    return (f"活动 Change 在 openspec/changes/{change_id}/。如果这个目录不存在，说明 Change 已经归档，"
+            f"文档在 openspec/changes/archive/ 下名字以 {change_id} 结尾的目录里。已归档后不得重新创建活动目录，也不得再次归档。")
+
+
 class Run:
     def __init__(self, cfg: Config, run_dir: Path):
         self.cfg = cfg
@@ -239,6 +247,7 @@ class Run:
         base = dict(
             repo=str(self.repo), reports=str(self.reports), issue_url=state.get("issue_url", ""),
             base=state.get("base", ""), change_id=state.get("change_id", ""),
+            change_doc=change_doc(state.get("change_id", "")),
             openspec_cmd=self.cfg.delivery["openspec_command"], phase_note="", feedback="", bootstrap_note="", extra="",
             coverage_note=self.coverage_note(),
         )
@@ -253,7 +262,13 @@ class Run:
         self.hops = 0
         prompt = prompts.render(template, **self.ctx(**values))
         self.say(f"调用 agent：{stage}（提示词 {self.dir / 'prompts' / f'{stage}.md'}）")
-        result = run_agent(self.cfg.agent, prompt, workdir=self.repo, run_dir=self.dir, stage=stage, echo=self.echo)
+        result = run_agent(self.cfg.agent, prompt, workdir=self.repo, run_dir=self.dir, stage=stage, echo=self.echo,
+                           cancel_check=lambda: (self.dir / "CANCEL").exists())
+        if result.code == 130 and (self.dir / "CANCEL").exists():
+            self.state.update({"status": "cancelled", "reason": "调用方取消了这次运行", "stage": stage})
+            self.save()
+            self.say(f"{stage} 进行中被取消，agent 已终止")
+            raise Cancelled()
         self.say(f"agent {stage} 退出码 {result.code}（日志 {result.log_path}）")
         return result
 
@@ -1159,6 +1174,7 @@ def summarize(run: Run) -> dict:
         "coverage": (state.get("coverage") or {}).get("percent"), "advisories": {k: len(v) for k, v in (state.get("advisories") or {}).items()},
         "stage_minutes": stage_minutes(run), "task_kind": state.get("task_kind"), "estimated_size": state.get("estimated_size"),
         "model": (state.get("toolchain") or {}).get("model"), "run_dir": str(run.dir),
+        "minutes": round(sum(stage_minutes(run).values()), 1),
     }
 
 

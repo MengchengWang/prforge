@@ -63,13 +63,26 @@ class ApiError(Exception):
 
 
 
-def execute_tool(name: str, args: dict, workdir: Path, reports: Path) -> str:
+def execute_tool(name: str, args: dict, workdir: Path, reports: Path, cancel_check=None) -> str:
     if name == "shell":
         try:
             # Command output can hold arbitrary bytes (binary files, cut-off multibyte text); never let that kill the run.
-            proc = subprocess.run(["bash", "-c", str(args.get("command", ""))], cwd=workdir, text=True,
-                                  capture_output=True, timeout=SHELL_TIMEOUT, errors="replace")
-            output = (proc.stdout or "") + (proc.stderr or "")
+            proc = subprocess.Popen(["bash", "-c", str(args.get("command", ""))], cwd=workdir, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, errors="replace", start_new_session=True)
+            cancelled = False
+            while proc.poll() is None:
+                if cancel_check and cancel_check():
+                    cancelled = True
+                    try:
+                        os.killpg(proc.pid, 9)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    break
+                time.sleep(0.5)
+            out, err = proc.communicate(timeout=SHELL_TIMEOUT)
+            if cancelled:
+                return "运行已被取消，这条命令被终止"
+            output = (out or "") + (err or "")
             return f"exit={proc.returncode}\n{output[-OUTPUT_LIMIT:]}"
         except subprocess.TimeoutExpired:
             return f"exit=124\n命令超过 {SHELL_TIMEOUT} 秒未结束"
@@ -174,7 +187,7 @@ def chat(base_url: str, api_key: str, model: str, messages: list[dict], timeout:
 
 
 def run_api_agent(agent_cfg: dict, prompt: str, *, workdir: Path, run_dir: Path, log_path: Path, echo,
-                  call=chat) -> int:
+                  call=chat, cancel_check=None) -> int:
     base_url = agent_cfg.get("api_base_url", "")
     model = agent_cfg.get("api_model", "")
     api_key = os.environ.get(agent_cfg.get("api_key_env", ""), "")
@@ -200,6 +213,9 @@ def run_api_agent(agent_cfg: dict, prompt: str, *, workdir: Path, run_dir: Path,
         max_turns = int(agent_cfg.get("api_max_turns", 200))
         out(f"[prforge] model={model} base={base_url} protocol={protocol}")
         for turn in range(1, max_turns + 1):
+            if cancel_check and cancel_check():
+                out(f"[prforge] 运行被取消，停在第 {turn - 1} 轮之后")
+                return 130
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 out(f"[prforge] 超时，已运行 {turn - 1} 轮")
@@ -224,7 +240,7 @@ def run_api_agent(agent_cfg: dict, prompt: str, *, workdir: Path, run_dir: Path,
                 name = tool_call["name"]
                 out(f"  $ {name} {json.dumps(arguments, ensure_ascii=False)[:600]}")
                 try:
-                    result = execute_tool(name, arguments, workdir, reports)
+                    result = execute_tool(name, arguments, workdir, reports, cancel_check)
                 except Exception as exc:  # a broken tool call is something for the model to see, not a crash
                     result = f"工具执行出错：{type(exc).__name__}: {exc}"
                 out("  " + result.strip()[:OUTPUT_LIMIT])
