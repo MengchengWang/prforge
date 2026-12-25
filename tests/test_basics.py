@@ -475,6 +475,34 @@ class CancelDuringCommandTests(unittest.TestCase):
             self.assertEqual(code, 0)
 
 
+class CommandLineTests(unittest.TestCase):
+    """The command line is an entry point too; a crash here means nothing runs at all."""
+
+    def test_run_from_a_requirement_file_starts_a_run(self):
+        import contextlib
+        import io
+        import sys
+        from unittest import mock
+        from prforge import cli
+        recorded = []
+        with TemporaryDirectory() as tmp:
+            (Path(tmp) / "req.md").write_text("# 做一件事\n", encoding="utf-8")
+            out = io.StringIO()
+            argv = ["prforge", "--config", str(Path(tmp) / "none.toml"), "run", "--requirement", str(Path(tmp) / "req.md"),
+                    "--repo", "/nowhere/repo.git", "--task-kind", "feature", "--estimated-size", "small"]
+            with mock.patch.object(cli, "STATE_ROOT", Path(tmp) / "state"), \
+                 mock.patch.object(cli, "run_and_record", side_effect=lambda run, **kw: recorded.append(run) or 0), \
+                 mock.patch.object(cli, "preflight", return_value=True), \
+                 mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as stopped:
+                    cli.main()
+            code = stopped.exception.code
+            self.assertEqual(code, 0)
+            self.assertIn(f"运行目录：{recorded[0].dir}", out.getvalue())
+            self.assertEqual((recorded[0].state["task_kind"], recorded[0].state["estimated_size"]), ("feature", "small"))
+            self.assertEqual(json.loads((recorded[0].dir / "state.json").read_text(encoding="utf-8"))["stage"], "setup")
+
+
 if __name__ == "__main__":
     unittest.main()
 

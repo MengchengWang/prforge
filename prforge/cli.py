@@ -46,8 +46,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
     name = Path(issue["repo_spec"].rstrip("/").replace(".git", "")).name
     tag = f"issue-{issue['issue_number']}" if issue["issue_number"] else Path(issue["requirement_file"]).stem
-    run = new_run(cfg, issue, name, tag)
-    print(f"运行目录：{run_dir}\n仓库：{issue['repo_spec']}；issue：{issue['issue_number'] or issue['requirement_file']}")
+    run = new_run(cfg, issue, name, tag, task_kind=args.task_kind, estimated_size=args.estimated_size)
+    print(f"运行目录：{run.dir}\n仓库：{issue['repo_spec']}；issue：{issue['issue_number'] or issue['requirement_file']}")
     if not preflight(run, ping=True):
         return 2
     return run_and_record(run, callback_url=args.callback_url)
