@@ -10,7 +10,8 @@ from uuid import uuid4
 
 from . import __version__
 from .config import CONFIG_PATH, STATE_ROOT, TEMPLATE, Config
-from .pipeline import Fail, Run, execute, failed, parse_issue
+from .pipeline import Fail, Run, parse_issue, run_and_record
+from . import ledger
 from .preflight import blocking_failures, render, run_preflight
 from .shell import CmdError
 
@@ -45,22 +46,23 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
     name = Path(issue["repo_spec"].rstrip("/").replace(".git", "")).name
     tag = f"issue-{issue['issue_number']}" if issue["issue_number"] else Path(issue["requirement_file"]).stem
+    run = new_run(cfg, issue, name, tag)
+    print(f"运行目录：{run_dir}\n仓库：{issue['repo_spec']}；issue：{issue['issue_number'] or issue['requirement_file']}")
+    if not preflight(run, ping=True):
+        return 2
+    return run_and_record(run, callback_url=args.callback_url)
+
+
+def new_run(cfg: Config, issue: dict, name: str, tag: str, **labels) -> Run:
     run_dir = STATE_ROOT.expanduser() / "runs" / f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:4]}-{name}-{tag}"
     run_dir.mkdir(parents=True, exist_ok=True)
     run = Run(cfg, run_dir)
     run.state.update(issue)
     run.state["stage"] = "setup"
-    print(f"运行目录：{run_dir}\n仓库：{issue['repo_spec']}；issue：{issue['issue_number'] or issue['requirement_file']}")
-    if not preflight(run, ping=True):
-        return 2
-    try:
-        return execute(run)
-    except (Fail, CmdError) as exc:
-        return failed(run, str(exc))
-    except Exception as exc:  # an unexpected crash must still leave the run marked failed, not "running"
-        import traceback
-
-        return failed(run, f"工具自身出错（{type(exc).__name__}: {exc}）\n{traceback.format_exc()[-2500:]}")
+    run.state["task_kind"] = labels.get("task_kind")
+    run.state["estimated_size"] = labels.get("estimated_size")
+    run.save()
+    return run
 
 
 def run_issue_folder(args: argparse.Namespace) -> int:
@@ -99,6 +101,27 @@ def preflight(run: Run, ping: bool) -> bool:
     return False
 
 
+def cmd_serve(_: argparse.Namespace) -> int:
+    from .service import serve
+
+    serve()
+    return 0
+
+
+def cmd_feedback(args: argparse.Namespace) -> int:
+    record = ledger.set_feedback(args.run_id, not args.rejected, args.note)
+    if record is None:
+        print(f"能力记录里没有这次运行：{args.run_id}", file=sys.stderr)
+        return 2
+    print(f"已记录：{'采纳' if not args.rejected else '退回'} {args.run_id}")
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    print(ledger.report(args.model))
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = Config.load(Path(args.config).expanduser() if args.config else None)
     checks = run_preflight(cfg, args.repo, args.base, ping=not args.no_ping)
@@ -120,14 +143,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         return 0
     if not preflight(run, ping=False):
         return 2
-    try:
-        return execute(run, start_from=args.from_stage)
-    except (Fail, CmdError) as exc:
-        return failed(run, str(exc))
-    except Exception as exc:  # an unexpected crash must still leave the run marked failed, not "running"
-        import traceback
-
-        return failed(run, f"工具自身出错（{type(exc).__name__}: {exc}）\n{traceback.format_exc()[-2500:]}")
+    return run_and_record(run, start_from=args.from_stage, callback_url=args.callback_url)
 
 
 def cmd_list(_: argparse.Namespace) -> int:
@@ -164,6 +180,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("init", help="生成配置模板").set_defaults(func=cmd_init)
 
+    sub.add_parser("serve", help="以 MCP 服务方式运行（标准输入输出），给大模型调用").set_defaults(func=cmd_serve)
+
+    feedback = sub.add_parser("feedback", help="记录你对一次运行结果的裁决，服务靠这个学习能力边界")
+    feedback.add_argument("run_id")
+    group = feedback.add_mutually_exclusive_group(required=True)
+    group.add_argument("--accepted", action="store_true", help="结果可以采纳")
+    group.add_argument("--rejected", action="store_true", help="结果要退回")
+    feedback.add_argument("--note", default="", help="原因，退回时必填")
+    feedback.set_defaults(func=cmd_feedback)
+
+    report = sub.add_parser("report", help="能力报告：实测的成功率、耗时、失败原因和反馈")
+    report.add_argument("--model", help="只看某个模型")
+    report.set_defaults(func=cmd_report)
+
     doctor = sub.add_parser("doctor", help="入口预检：不启动任何 agent，检查环境是否就绪")
     doctor.add_argument("--repo", help="要检查的代码仓库（owner/name 或 git 地址）")
     doctor.add_argument("--base", help="基线分支")
@@ -179,12 +209,16 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--agent", help="本次运行使用的 agent preset")
     run.add_argument("--no-push", action="store_true", help="只在本地提交，不推送、不建 PR")
     run.add_argument("--no-merge-spec", action="store_true", help="创建规格 PR 但不合并它")
+    run.add_argument("--callback-url", help="运行结束后把结果 POST 到这个地址")
+    run.add_argument("--task-kind", help="任务类型标签，例如 bugfix / feature / refactor，用于能力统计")
+    run.add_argument("--estimated-size", help="预估规模：small / medium / large，用于能力统计")
     run.set_defaults(func=cmd_run)
 
     resume = sub.add_parser("resume", help="从失败的阶段继续")
     resume.add_argument("run_dir")
     resume.add_argument("--from", dest="from_stage", help="强制从某个阶段重新开始")
     resume.add_argument("--agent")
+    resume.add_argument("--callback-url", help="运行结束后把结果 POST 到这个地址")
     resume.set_defaults(func=cmd_resume)
 
     sub.add_parser("list", help="列出所有运行").set_defaults(func=cmd_list)

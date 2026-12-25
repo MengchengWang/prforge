@@ -119,6 +119,10 @@ class Fail(Exception):
     pass
 
 
+class Cancelled(Exception):
+    """cancel_run was called; the run stops at the next stage boundary."""
+
+
 def now() -> str:
     return datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S")
 
@@ -1035,6 +1039,7 @@ class Run:
         state["stage"] = "done"
         state["finishedAt"] = datetime.now(timezone.utc).isoformat()
         self.save()
+        self.reports.mkdir(parents=True, exist_ok=True)
         (self.reports / "result.json").write_text(json.dumps(state.get("result", {}), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         result = state.get("result", {})
         self.say("=" * 60)
@@ -1061,6 +1066,12 @@ def execute(run: Run, start_from: str | None = None) -> int:
     while True:
         stage = state["stage"]
         state.setdefault("attempts", {})
+        if (run.dir / "CANCEL").exists():
+            state["status"] = "cancelled"
+            state["reason"] = "调用方取消了这次运行"
+            run.save()
+            run.say("已取消")
+            raise Cancelled()
         run.hops += 1
         if run.hops > MAX_HOPS:
             raise Fail(f"阶段之间来回跳转超过 {MAX_HOPS} 次而没有调用任何 agent，判定为循环（停在 {stage}）")
@@ -1090,6 +1101,8 @@ def execute(run: Run, start_from: str | None = None) -> int:
             if exc.stage not in STAGES:
                 raise Fail(f"想把工作打回到不存在的阶段 {exc.stage!r}；这是工具自身的缺陷") from exc
             state.setdefault("feedback", {})[exc.stage] = exc.reason
+            state.setdefault("rejections", []).append({"stage": stage, "sent_back_to": exc.stage, "attempt": attempts,
+                                                       "at": datetime.now(timezone.utc).isoformat(), "reason": exc.reason[:600]})
             run.say(f"↩ 打回 {exc.stage}（第 {attempts} 次）：{exc.reason[:800]}")
             if attempts <= run.limit(exc.stage):
                 time.sleep(min(30 * attempts, RETRY_BACKOFF_MAX))
@@ -1099,11 +1112,118 @@ def execute(run: Run, start_from: str | None = None) -> int:
         run.save()
 
 
-def failed(run: Run, reason: str) -> int:
+def change_size(run: Run) -> dict:
+    """Files and lines this branch adds, read from git rather than from any report."""
+    try:
+        base = run.git("merge-base", f"origin/{run.state['base']}", "HEAD").stdout.strip()
+        rows = [line.split("\t") for line in run.git("diff", "--numstat", base, "HEAD").stdout.splitlines() if line.strip()]
+        return {"files_changed": len(rows),
+                "lines_added": sum(int(r[0]) for r in rows if r[0].isdigit()),
+                "lines_removed": sum(int(r[1]) for r in rows if r[1].isdigit())}
+    except Exception:
+        return {"files_changed": None, "lines_added": None, "lines_removed": None}
+
+
+def stage_minutes(run: Run) -> dict:
+    """Minutes each agent stage actually worked, from the event log."""
+    events = run.dir / "events.jsonl"
+    if not events.is_file():
+        return {}
+    spans: dict[str, list[float]] = {}
+    open_since: dict[str, datetime] = {}
+    for line in events.read_text(encoding="utf-8").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        message, at = event.get("message", ""), datetime.fromisoformat(event["at"])
+        if message.startswith("调用 agent："):
+            open_since[message.split("：", 1)[1].split("（")[0]] = at
+        elif message.startswith("agent ") and "退出码" in message:
+            stage = message.split()[1]
+            if stage in open_since:
+                spans.setdefault(stage, []).append((at - open_since.pop(stage)).total_seconds() / 60)
+    return {stage: round(sum(values), 1) for stage, values in spans.items()}
+
+
+def summarize(run: Run) -> dict:
+    """What a caller needs to know about a run, without opening any file."""
+    state = run.state
+    rejections = state.get("rejections") or []
+    return {
+        "run_id": run.dir.name, "status": state.get("status"), "stage": state.get("stage"), "phase": state.get("phase"),
+        "title": state.get("title"), "repo": state.get("repo_spec"), "branch": state.get("code_branch"),
+        "change_id": state.get("change_id"), "result": state.get("result"), "reason": state.get("reason"),
+        "rejections": len(rejections), "rejection_stages": sorted({r["sent_back_to"] for r in rejections}),
+        "last_rejection": rejections[-1] if rejections else None,
+        "coverage": (state.get("coverage") or {}).get("percent"), "advisories": {k: len(v) for k, v in (state.get("advisories") or {}).items()},
+        "stage_minutes": stage_minutes(run), "task_kind": state.get("task_kind"), "estimated_size": state.get("estimated_size"),
+        "model": (state.get("toolchain") or {}).get("model"), "run_dir": str(run.dir),
+    }
+
+
+def run_and_record(run: Run, start_from: str | None = None, callback_url: str | None = None, quiet: bool = False) -> int:
+    """Run to the end, then do everything that must happen afterwards exactly once:
+    mark the outcome, write the ledger line, and call back the caller."""
+    from . import ledger
+
+    started = time.time()
+    code = 1
+    try:
+        code = execute(run, start_from)
+    except Cancelled:
+        code = 130
+    except (Fail, CmdError) as exc:
+        code = failed(run, str(exc), quiet=quiet)
+    except Exception as exc:  # a tool crash must still leave the run marked failed, not "running"
+        import traceback
+
+        code = failed(run, f"工具自身出错（{type(exc).__name__}: {exc}）\n{traceback.format_exc()[-2500:]}", quiet=quiet)
+    summary = summarize(run)
+    record = {
+        "run_id": run.dir.name, "at": datetime.now(timezone.utc).isoformat(),
+        "outcome": run.state.get("status"), "reason": (run.state.get("reason") or "")[:600],
+        "failure_class": None if run.state.get("status") == "done" else ledger.failure_class(run.state.get("reason") or ""),
+        "model": summary["model"] or run.cfg.agent["model"] or run.cfg.agent.get("api_model") or run.cfg.agent["preset"],
+        "agent": run.cfg.agent["preset"], "repo": Path(str(run.state.get("repo_spec", "")).rstrip("/").removesuffix(".git")).name,
+        "task_kind": run.state.get("task_kind"), "estimated_size": run.state.get("estimated_size"),
+        "minutes": round((time.time() - started) / 60, 1), "stage_minutes": summary["stage_minutes"],
+        "rejections": summary["rejections"], "rejection_stages": summary["rejection_stages"],
+        "coverage": summary["coverage"], "change": change_size(run),
+    }
+    if start_from:
+        record["resumed_from"] = start_from
+    run.reports.mkdir(parents=True, exist_ok=True)
+    (run.reports / "run-record.json").write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        ledger.append(record)
+    except OSError as exc:
+        run.say(f"能力记录没有写进去：{exc}")
+    if callback_url:
+        post_callback(callback_url, summary)
+    return code
+
+
+def post_callback(url: str, summary: dict) -> None:
+    """Tell the caller a run has ended. Best effort: the result is on disk regardless."""
+    import urllib.request
+
+    request = urllib.request.Request(url, data=json.dumps({"event": "run_finished", **summary}, ensure_ascii=False).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            response.read()
+    except Exception as exc:
+        print(f"[{now()}] 回调失败（结果已保存在运行目录）：{url} → {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+
+def failed(run: Run, reason: str, quiet: bool = False) -> int:
     run.state["status"] = "failed"
     run.state["reason"] = reason
     run.save()
-    print(f"\n[{now()}] ✗ 失败：{reason}\n\n运行目录：{run.dir}\n"
-          f"查看过程：cat {run.dir / 'events.jsonl'}\n"
-          f"排除问题后续跑：prforge resume {run.dir}", file=sys.stderr, flush=True)
+    if not quiet:
+        print(f"\n[{now()}] ✗ 失败：{reason}\n\n运行目录：{run.dir}\n"
+              f"排除问题后续跑：prforge resume {run.dir}", file=sys.stderr, flush=True)
+    else:
+        print(f"[{now()}] ✗ 失败：{reason[:800]}", flush=True)
     return 1
