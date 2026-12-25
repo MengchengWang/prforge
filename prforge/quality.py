@@ -10,6 +10,7 @@ import fnmatch
 import json
 import re
 import subprocess
+import threading
 from pathlib import Path
 
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -173,6 +174,9 @@ def derive_test_command(check_command: str) -> str | None:
 COVERAGE_VERSION = "7.10.7"
 
 
+_tool_lock = threading.Lock()
+
+
 def ensure_coverage(tools_dir: Path, download: bool = True) -> dict:
     """Make coverage.py importable without touching the system Python.
 
@@ -196,7 +200,15 @@ def ensure_coverage(tools_dir: Path, download: bool = True) -> dict:
     import hashlib
     import zipfile
 
-    tools_dir.mkdir(parents=True, exist_ok=True)
+    # Runs may start in parallel; only one of them fetches the tool, the others reuse it.
+    with _tool_lock:
+        if marker.is_file():
+            return {"ok": True, "env": {"PYTHONPATH": str(site)}, "version": COVERAGE_VERSION,
+                    "sha256": marker.read_text().strip(), "message": f"使用 prforge 自带的 coverage {COVERAGE_VERSION}"}
+        return _fetch_coverage(tools_dir, site, marker)
+
+
+def _fetch_coverage(tools_dir: Path, site: Path, marker: Path) -> dict:
     try:
         done = subprocess.run(["python3", "-m", "pip", "download", f"coverage=={COVERAGE_VERSION}", "--no-deps",
                                "--only-binary=:all:", "--dest", str(tools_dir), "--quiet", "--disable-pip-version-check"],
@@ -214,7 +226,10 @@ def ensure_coverage(tools_dir: Path, download: bool = True) -> dict:
     wheel = wheels[-1]
     digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
     zipfile.ZipFile(wheel).extractall(site)
-    marker.write_text(digest, encoding="utf-8")
+    # The marker is what tells later runs the tool is complete, so it appears only once the files are all there.
+    pending = marker.with_suffix(".pending")
+    pending.write_text(digest, encoding="utf-8")
+    pending.replace(marker)
     return {"ok": True, "env": {"PYTHONPATH": str(site)}, "version": COVERAGE_VERSION, "sha256": digest,
             "message": f"已下载并固定 coverage {COVERAGE_VERSION}（sha256 {digest[:12]}）"}
 

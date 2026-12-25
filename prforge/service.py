@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -21,7 +22,7 @@ PROTOCOL_VERSION = "2024-11-05"
 WAIT_MAX_SECONDS = 3600
 
 TOOLS = [
-    {"name": "start_run", "description": "把一份需求交给 prforge，在代码仓库里跑出可合并的分支或 PR，全程没有人工审批。立即返回 run_id；用 wait_run 等结果，或给 callback_url 让它结束时来通知。需求要写明目标、要改的文件、行为、验收示例和测试命令。同一仓库的多个子任务请按顺序跑，不要并行。",
+    {"name": "start_run", "description": "把一份足够具体、足够小的需求交给 prforge，它会在代码仓库里跑出可合并的分支或 PR，全程没有人工审批。立即返回 run_id，之后用 wait_run 取结果。可以同时提交多个，是否并行、并行多少由你判断：每个运行有自己的目录和仓库克隆，互不干扰。同一仓库的并行运行各自产出独立分支，合入顺序由你安排；后合入的那个在合入前需要重新同步主干。需求要写明目标、要改的文件、行为、验收示例和测试命令。",
      "inputSchema": {"type": "object", "required": ["requirement", "repo"], "properties": {
          "requirement": {"type": "string", "description": "需求正文（Markdown，第一行是标题）。需求文本不能改变仓库、分支、阈值等任何配置。"},
          "repo": {"type": "string", "description": "代码仓库：owner/name，或 git 地址、本地路径"},
@@ -29,9 +30,10 @@ TOOLS = [
          "callback_url": {"type": "string", "description": "运行结束时把结果 POST 到这个地址"},
          "task_kind": {"type": "string", "description": "任务类型标签，例如 bugfix / feature / refactor"},
          "estimated_size": {"type": "string", "description": "预估规模：small / medium / large"}}}},
-    {"name": "wait_run", "description": "阻塞到运行结束或超时，返回结果。等待期间不消耗 token。超时不会取消运行，可以再次调用继续等。",
-     "inputSchema": {"type": "object", "required": ["run_id"], "properties": {
-         "run_id": {"type": "string"},
+    {"name": "wait_run", "description": "阻塞到运行结束或超时，返回结果。等待期间不消耗 token。超时不会取消运行，可以再次调用继续等。提交之后可以先去做别的事，想取结果时再调用。传 run_ids 可以一次等几个运行，全部结束才返回。",
+     "inputSchema": {"type": "object", "properties": {
+         "run_id": {"type": "string", "description": "等这一个运行"},
+         "run_ids": {"type": "array", "items": {"type": "string"}, "description": "等这几个运行，全部结束才返回"},
          "timeout_seconds": {"type": "integer", "description": "最长等待秒数，默认 600，最大 3600"}}}},
     {"name": "get_run", "description": "查看一次运行的当前状态：在哪个阶段、被打回几次和原因、结果。",
      "inputSchema": {"type": "object", "required": ["run_id"], "properties": {"run_id": {"type": "string"}}}},
@@ -114,13 +116,24 @@ class Service:
         thread.start()
         return {"run_id": run_dir.name, "status": "running", "preflight": render(checks)}
 
-    def wait(self, run_id: str, timeout_seconds: int | None = None) -> dict:
+    def wait(self, run_id: str | None = None, timeout_seconds: int | None = None, run_ids: list[str] | None = None) -> dict:
+        ids = list(run_ids) if run_ids else [run_id]
+        if not ids or any(not i for i in ids):
+            raise Fail("需要 run_id，或者 run_ids")
         timeout = max(1, min(int(timeout_seconds or 600), WAIT_MAX_SECONDS))
-        event = self.live.get(run_id)
-        finished = event.wait(timeout) if event else self._watch(run_id, timeout)
-        summary = summarize(self.load(run_id))
-        summary["finished"] = bool(finished) or summary["status"] not in ("running", None)
-        return summary
+        deadline = time.monotonic() + timeout
+        summaries = []
+        for i, name in enumerate(ids):
+            left = max(0.0, deadline - time.monotonic())
+            event = self.live.get(name)
+            # A run owned by this process: block on its event. Leftover time goes to the runs after it.
+            finished = event.wait(left) if event else self._watch(name, int(left))
+            summary = summarize(self.load(name))
+            summary["finished"] = bool(finished) or summary["status"] not in ("running", None)
+            summaries.append(summary)
+        if len(ids) == 1 and not run_ids:
+            return summaries[0]
+        return {"runs": summaries, "all_finished": all(s["finished"] for s in summaries)}
 
     def _watch(self, run_id: str, timeout: int) -> bool:
         """A run owned by another process: watch its state file, slowly. Used only when wait_run is called
@@ -198,7 +211,9 @@ class Service:
             return self.start(a["requirement"], a["repo"], a.get("base"), a.get("callback_url"),
                               a.get("task_kind"), a.get("estimated_size"))
         if name == "wait_run":
-            return self.wait(a["run_id"], a.get("timeout_seconds"))
+            if bool(a.get("run_id")) == bool(a.get("run_ids")):
+                raise Fail("run_id 和 run_ids 二选一")
+            return self.wait(a.get("run_id"), a.get("timeout_seconds"), a.get("run_ids"))
         if name == "get_run":
             return summarize(self.load(a["run_id"]))
         if name == "list_runs":
@@ -214,10 +229,13 @@ class Service:
         raise Fail(f"未知的工具：{name}")
 
 
-INSTRUCTIONS = """prforge 把一份需求变成可合并的分支或 PR，没有人工审批。
-调用前先看 capability_report，判断这个任务适不适合交给它；不适合的就拆成更小、更具体、不需要再做决定的子任务。
-子任务按顺序跑。需求里写全：目标、要改的文件、行为、验收示例、测试命令。
-start_run 立即返回；用 wait_run 等结果，或者给 callback_url。失败时读 reason 和 last_rejection，多半是需求还不够具体。"""
+INSTRUCTIONS = """prforge 是一条斩杀线：一个任务足够具体、足够小，就可以直接交给它，它会跑出一个可合并的分支或 PR，没有人工审批。
+调用前看 capability_report，用它判断手头的任务在不在斩杀线以内；不在的就先拆成更小、更具体、不需要再做决定的子任务。
+
+用法：
+- start_run 立即返回。之后可以 wait_run 阻塞等结果，也可以先做别的事、回头再等，或者给 callback_url。
+- 是否并行、并行多少由你判断，服务对并行是安全的。同一仓库的并行运行各自产出独立分支，合入顺序由你安排。
+- 失败时读 reason 和 last_rejection：多半是需求还不够具体，或者任务其实比看上去大。看过结果后用 report_feedback 给出裁决。"""
 
 
 def serve(service: Service | None = None, out=None) -> None:

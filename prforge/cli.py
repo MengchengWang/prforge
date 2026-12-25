@@ -101,10 +101,10 @@ def preflight(run: Run, ping: bool) -> bool:
     return False
 
 
-def cmd_serve(_: argparse.Namespace) -> int:
-    from .service import serve
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .service import Service, serve
 
-    serve()
+    serve(Service(Config.load(Path(args.config).expanduser() if args.config else None)))
     return 0
 
 

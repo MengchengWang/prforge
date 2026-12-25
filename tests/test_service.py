@@ -197,6 +197,26 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaises(Fail):
             self.svc.call("explode", {})
 
+    def test_several_runs_start_in_parallel_and_can_be_waited_for_together(self):
+        class Slow(FakeRunner):
+            def __call__(self, run, **kw):
+                time.sleep(0.3)
+                return super().__call__(run, **kw)
+        self.svc.runner = Slow()
+        started = [self.start() for _ in range(3)]
+        self.assertEqual(len({s["run_id"] for s in started}), 3)
+        self.assertTrue(all(self.svc.threads[s["run_id"]].is_alive() for s in started))  # really concurrent
+        answer = self.svc.wait(run_ids=[s["run_id"] for s in started], timeout_seconds=10)
+        self.assertTrue(answer["all_finished"])
+        self.assertEqual([r["status"] for r in answer["runs"]], ["done"] * 3)
+        self.assertEqual(len({r["run_dir"] for r in answer["runs"]}), 3)  # each run has its own directory
+
+    def test_wait_needs_exactly_one_of_run_id_and_run_ids(self):
+        with self.assertRaises(Fail):
+            self.svc.call("wait_run", {})
+        with self.assertRaises(Fail):
+            self.svc.call("wait_run", {"run_id": "a", "run_ids": ["a"]})
+
     def test_list_runs(self):
         run_id = self.start()["run_id"]
         self.svc.wait(run_id, 10)
@@ -272,6 +292,8 @@ class ProtocolTests(unittest.TestCase):
             self.assertIs(sys.stdout, saved)
 
     def test_every_tool_schema_names_its_required_fields(self):
+        self.assertNotIn("不要并行", json.dumps(TOOLS, ensure_ascii=False))  # parallelism is the caller's call
+        self.assertIn("斩杀线", INSTRUCTIONS)
         for tool in TOOLS:
             for name in tool["inputSchema"].get("required", []):
                 self.assertIn(name, tool["inputSchema"]["properties"], tool["name"])
@@ -331,6 +353,32 @@ class CallbackTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(record["outcome"], "failed")
         self.assertEqual(record["failure_class"], "tool_bug")
+
+
+class ServeConfigTests(unittest.TestCase):
+    def test_serve_honours_the_config_option(self):
+        import argparse
+        import contextlib
+        import io
+        from prforge import cli
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "prforge.toml"
+            path.write_text('[agent]\npreset = "kimi"\nmodel = "k2"\n', encoding="utf-8")
+            seen = {}
+
+            def fake(service):
+                seen["model"] = service.cfg.agent["model"]
+                raise KeyboardInterrupt  # stop before reading stdin
+
+            original = cli.serve if hasattr(cli, "serve") else None
+            from prforge import service as service_module
+            original_serve, service_module.serve = service_module.serve, fake
+            try:
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+                    cli.cmd_serve(argparse.Namespace(config=str(path)))
+            finally:
+                service_module.serve = original_serve
+            self.assertEqual(seen["model"], "k2")
 
 
 class RealProcessTests(unittest.TestCase):
